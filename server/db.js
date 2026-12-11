@@ -192,6 +192,12 @@ function open(file = DB_PATH) {
       updated_at INTEGER NOT NULL,
       PRIMARY KEY (question_id, scorer_id)
     );
+    CREATE TABLE IF NOT EXISTS online_time (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      data TEXT NOT NULL,
+      mt INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS practice_rankings (
       chamber_id INTEGER NOT NULL REFERENCES chambers(id) ON DELETE CASCADE,
       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,

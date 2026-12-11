@@ -55,6 +55,22 @@ function createApp(db0, { publicDir = path.join(__dirname, '..', 'public'), dbFi
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
+  // The "My online time" phone app (an Android app, served from https://localhost) syncs through /api/online-time.
+  // Only those routes accept its cross-origin calls, and it signs in with a bearer token instead of a cookie.
+  const ONLINE_TIME_ORIGINS = new Set(['https://localhost', 'http://localhost', 'capacitor://localhost']);
+  app.use('/api/online-time', (req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin && ONLINE_TIME_ORIGINS.has(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, PUT, POST, OPTIONS');
+      res.setHeader('Access-Control-Max-Age', '86400');
+    }
+    if (req.method === 'OPTIONS') return res.status(204).end();
+    next();
+  });
+
   // Changes made offline are sent later with the time they really happened (X-Op-Time, already in server time).
   // While a request is handled, now() returns that time, so speeches, questions and timers line up with the round.
   let opNow = null;
@@ -86,7 +102,8 @@ function createApp(db0, { publicDir = path.join(__dirname, '..', 'public'), dbFi
 
   // ---------- auth ----------
   function currentUser(req) {
-    const token = parseCookies(req.headers.cookie).sid;
+    const bearer = /^\/api\/online-time(\/|$)/.test(req.path) && /^Bearer ([0-9a-f]{64})$/.exec(String(req.headers.authorization || ''));
+    const token = bearer ? bearer[1] : parseCookies(req.headers.cookie).sid;
     if (!token) return null;
     return q(`SELECT u.id, u.username, u.display_name, u.school, u.role FROM sessions s
               JOIN users u ON u.id = s.user_id WHERE s.token = ?`).get(token) || null;
@@ -1225,6 +1242,42 @@ function createApp(db0, { publicDir = path.join(__dirname, '..', 'public'), dbFi
       return cid;
     });
     return { id, password };
+  }));
+
+  // ---------- "My online time" phone app sync (private to the signed-in user) ----------
+  app.post('/api/online-time/login', wrap((req) => {
+    const { username, password } = req.body || {};
+    const u = q('SELECT * FROM users WHERE username = ?').get(String(username || '').trim());
+    if (!u || !checkPassword(String(password || ''), u.password_hash)) throw new HttpError(401, 'Wrong username or password.');
+    const token = crypto.randomBytes(32).toString('hex');
+    q('INSERT INTO sessions (token, user_id) VALUES (?, ?)').run(token, u.id);
+    return { token, display_name: u.display_name };
+  }));
+  app.post('/api/online-time/logout', wrap((req) => {
+    const m = /^Bearer ([0-9a-f]{64})$/.exec(String(req.headers.authorization || ''));
+    if (m) q('DELETE FROM sessions WHERE token = ?').run(m[1]);
+    return { ok: true };
+  }));
+  app.get('/api/online-time', wrap((req) => {
+    const u = requireUser(req);
+    const row = q('SELECT data, mt FROM online_time WHERE user_id = ?').get(u.id);
+    return { display_name: u.display_name, data: row ? JSON.parse(row.data) : null, mt: row ? row.mt : 0 };
+  }));
+  // Saves the phone's whole state. `base` is the version the phone last saw: if another device saved
+  // since then, nothing is overwritten and the newer copy comes back (409) for the phone to merge.
+  app.put('/api/online-time', wrap((req, res) => {
+    const u = requireUser(req);
+    const b = req.body || {};
+    const mt = Number(b.mt), base = Number(b.base) || 0;
+    if (!b.data || typeof b.data !== 'object' || !Number.isFinite(mt)) throw bad('Nothing to save.');
+    const data = JSON.stringify(b.data);
+    if (data.length > 900000) throw bad('This is too large to sync.');
+    const cur = q('SELECT data, mt FROM online_time WHERE user_id = ?').get(u.id);
+    if (cur && cur.mt > base) { res.status(409); return { data: JSON.parse(cur.data), mt: cur.mt }; }
+    const saved = Math.max(mt, cur ? cur.mt + 1 : 0);
+    q(`INSERT INTO online_time (user_id, data, mt, updated_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET data = excluded.data, mt = excluded.mt, updated_at = excluded.updated_at`).run(u.id, data, saved, Date.now());
+    return { mt: saved };
   }));
 
   // ---------- personal trackers (private to their owner) ----------
